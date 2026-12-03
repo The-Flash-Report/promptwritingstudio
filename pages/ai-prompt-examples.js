@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import Layout from '../components/layout/Layout'
 import Link from 'next/link'
 import { allAuthenticCreatorPrompts } from '../data/all-authentic-creator-prompts'
@@ -6,6 +6,7 @@ import { categories } from '../data/sample-prompts'
 import EnhancedMeta from '../components/ui/EnhancedMeta'
 import YouTubeVideoSection from '../components/ui/YouTubeVideoSection'
 import EmailCapture from '../components/ui/EmailCapture'
+import { emitFormEvent, readClientAttribution } from '../lib/email/clientAttribution'
 
 export default function AIPromptExamples() {
   const [selectedCategory, setSelectedCategory] = useState('all')
@@ -13,7 +14,12 @@ export default function AIPromptExamples() {
   const [copiedId, setCopiedId] = useState(null)
   const [showEmailCapture, setShowEmailCapture] = useState(false)
   const [email, setEmail] = useState('')
+  const [botField, setBotField] = useState('')
+  const [emailSubmitting, setEmailSubmitting] = useState(false)
+  const [emailError, setEmailError] = useState('')
   const [emailSubmitted, setEmailSubmitted] = useState(false)
+  const modalViewedRef = useRef(false)
+  const modalStartedRef = useRef(false)
   const [favorites, setFavorites] = useState([])
   const [showCustomizer, setShowCustomizer] = useState(null)
   const [customizedPrompts, setCustomizedPrompts] = useState({})
@@ -139,13 +145,54 @@ export default function AIPromptExamples() {
     }
   }
 
-  // Handle email submission
+  useEffect(() => {
+    if (showEmailCapture && !emailSubmitted && !modalViewedRef.current) {
+      modalViewedRef.current = true
+      emitFormEvent('Form Viewed', 'ai-prompt-examples-modal')
+    }
+  }, [showEmailCapture, emailSubmitted])
+
+  const handleModalFocus = () => {
+    if (modalStartedRef.current) return
+    modalStartedRef.current = true
+    emitFormEvent('Form Started', 'ai-prompt-examples-modal')
+  }
+
+  // Handle email submission via Netlify Forms + Resend webhook
   const handleEmailSubmit = async (e) => {
     e.preventDefault()
-    console.log('Email submitted:', email)
-    setEmailSubmitted(true)
-    setShowEmailCapture(false)
-    alert('Thanks! Check your email for the Complete Prompt Library with 500+ examples.')
+    if (!email || emailSubmitting) return
+    setEmailSubmitting(true)
+    setEmailError('')
+    const sourceSlug = 'ai-prompt-examples-modal'
+    const currentAttr = readClientAttribution(sourceSlug)
+    emitFormEvent('Form Submitted', sourceSlug)
+    try {
+      const body = new URLSearchParams()
+      body.append('form-name', 'pws-newsletter')
+      body.append('email', email)
+      body.append('source', sourceSlug)
+      body.append('form_id', currentAttr.form_id)
+      body.append('signup_page', currentAttr.signup_page)
+      body.append('signup_utm_source', currentAttr.signup_utm_source)
+      body.append('signup_utm_medium', currentAttr.signup_utm_medium)
+      body.append('signup_utm_campaign', currentAttr.signup_utm_campaign)
+      body.append('signup_referrer', currentAttr.signup_referrer)
+      body.append('bot-field', botField)
+
+      const res = await fetch('/__forms.html', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      })
+      if (!res.ok) throw new Error(`status ${res.status}`)
+      setEmailSubmitted(true)
+      setEmail('')
+    } catch (err) {
+      setEmailError('Something went wrong. Try again in a moment.')
+    } finally {
+      setEmailSubmitting(false)
+    }
   }
 
   // Tutorial steps
@@ -669,45 +716,93 @@ export default function AIPromptExamples() {
           )}
 
           {/* Email Capture Modal */}
-          {showEmailCapture && !emailSubmitted && (
+          {showEmailCapture && (
             <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
               <div className="bg-white rounded-xl max-w-md w-full p-6">
                 <div className="text-center">
-                  <div className="text-4xl mb-4">🎉</div>
-                  <h3 className="text-xl font-bold mb-2">Great Choice!</h3>
-                  <p className="text-gray-600 mb-6">
-                    Get our complete library of 1000+ AI prompts delivered to your inbox, plus weekly updates with fresh examples.
-                  </p>
-                  
-                  <form onSubmit={handleEmailSubmit} className="space-y-4">
-                    <input
-                      type="email"
-                      placeholder="Enter your email address"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      required
-                      className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-                    />
-                    <div className="flex gap-3">
-                      <button
-                        type="submit"
-                        className="flex-1 bg-blue-600 text-white py-3 rounded-lg font-semibold hover:bg-blue-700 transition-colors"
-                      >
-                        Get Complete Library
-                      </button>
+                  {emailSubmitted ? (
+                    <div role="status" aria-live="polite" className="space-y-4 py-2">
+                      <h3 className="text-xl font-bold text-[#1A1A1A]">Thanks — check your inbox.</h3>
+                      <p className="text-gray-600">
+                        Confirmation email on its way. If you do not see it in a minute, check spam.
+                      </p>
                       <button
                         type="button"
                         onClick={() => setShowEmailCapture(false)}
-                        className="px-6 py-3 text-gray-600 hover:text-gray-800 transition-colors"
+                        className="px-6 py-2.5 bg-blue-600 text-white rounded-lg font-semibold hover:bg-blue-700 transition-colors"
                       >
-                        Maybe Later
+                        Close
                       </button>
                     </div>
-                  </form>
-                  
-                  <p className="text-xs text-gray-500 mt-4">
-                    No spam. Unsubscribe anytime. We respect your privacy.
-                  </p>
+                  ) : (
+                    <>
+                      <div className="text-4xl mb-4">🎉</div>
+                      <h3 className="text-xl font-bold mb-2">Great Choice!</h3>
+                      <p className="text-gray-600 mb-6">
+                        Get our complete library of 1000+ AI prompts delivered to your inbox, plus weekly updates with fresh examples.
+                      </p>
+
+                      <form
+                        name="pws-newsletter"
+                        method="POST"
+                        data-netlify="true"
+                        data-netlify-honeypot="bot-field"
+                        onFocus={handleModalFocus}
+                        onSubmit={handleEmailSubmit}
+                        className="space-y-4"
+                      >
+                        <input type="hidden" name="form-name" value="pws-newsletter" />
+                        <input type="hidden" name="source" value="ai-prompt-examples-modal" />
+                        <p style={{ position: 'absolute', left: '-9999px' }} aria-hidden="true">
+                          <label>
+                            Do not fill this out:{' '}
+                            <input
+                              name="bot-field"
+                              value={botField}
+                              onChange={(e) => setBotField(e.target.value)}
+                              tabIndex="-1"
+                              autoComplete="off"
+                            />
+                          </label>
+                        </p>
+                        <input
+                          type="email"
+                          name="email"
+                          placeholder="Enter your email address"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          required
+                          disabled={emailSubmitting}
+                          className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        />
+                        {emailError && (
+                          <p role="alert" className="text-sm text-red-700 text-left">
+                            {emailError}
+                          </p>
+                        )}
+                        <div className="flex gap-3">
+                          <button
+                            type="submit"
+                            disabled={emailSubmitting}
+                            className="flex-1 bg-blue-600 text-white py-3 rounded-lg font-semibold hover:bg-blue-700 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {emailSubmitting ? 'Sending…' : 'Get Complete Library'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowEmailCapture(false)}
+                            className="px-6 py-3 text-gray-600 hover:text-gray-800 transition-colors"
+                          >
+                            Maybe Later
+                          </button>
+                        </div>
+                      </form>
+
+                      <p className="text-xs text-gray-500 mt-4">
+                        No spam. Unsubscribe anytime. We respect your privacy.
+                      </p>
+                    </>
+                  )}
                 </div>
               </div>
             </div>

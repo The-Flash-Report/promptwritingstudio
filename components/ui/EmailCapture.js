@@ -9,6 +9,7 @@ export default function EmailCapture({
   theme = 'dark'
 }) {
   const [email, setEmail] = useState('')
+  const [botField, setBotField] = useState('')
   const [status, setStatus] = useState('idle')
   const [error, setError] = useState('')
   const [attribution, setAttribution] = useState(() => ({
@@ -75,6 +76,7 @@ export default function EmailCapture({
       body.append('signup_utm_medium', currentAttr.signup_utm_medium)
       body.append('signup_utm_campaign', currentAttr.signup_utm_campaign)
       body.append('signup_referrer', currentAttr.signup_referrer)
+      body.append('bot-field', botField)
       // POST to the static /__forms.html endpoint, not "/". On this Next.js
       // site "/" is served by the SSR runtime (GET/HEAD only) and returns 405,
       // so submissions silently fail. /__forms.html is the static form-
@@ -131,7 +133,7 @@ export default function EmailCapture({
       <input type="hidden" name="signup_utm_campaign" value={attribution.signup_utm_campaign} />
       <input type="hidden" name="signup_referrer" value={attribution.signup_referrer} />
       <p style={{ position: 'absolute', left: '-9999px' }} aria-hidden="true">
-        <label>Do not fill this out: <input name="bot-field" tabIndex="-1" autoComplete="off" /></label>
+        <label>Do not fill this out: <input name="bot-field" value={botField} onChange={(e) => setBotField(e.target.value)} tabIndex="-1" autoComplete="off" /></label>
       </p>
       {label && (
         <p className={`text-sm mb-2 ${labelColor} opacity-90`}>{label}</p>

@@ -106,6 +106,7 @@ export default async function handler(req, res) {
     process.env.RESEND_FROM ||
     'PromptWritingStudio <hello@send.promptwritingstudio.com>'
   const segmentId = process.env.RESEND_SEGMENT_ID
+  const source = reportSourceFor(record)
 
   if (!apiKey) {
     console.warn('Report email: RESEND_API_KEY missing, send skipped')
@@ -113,15 +114,25 @@ export default async function handler(req, res) {
       event: 'Signup Failed',
       email: clean,
       attribution,
-      extraProperties: { reason: 'not_configured' },
+      extraProperties: { reason: 'not_configured', report_source: source },
     })
     return res.status(503).json({ error: 'Email is not configured right now. Try again later.', code: 'not_configured' })
+  }
+
+  if (!segmentId) {
+    console.error('Report email: RESEND_SEGMENT_ID missing, signup skipped')
+    await capturePostHogEvent({
+      event: 'Signup Failed',
+      email: clean,
+      attribution,
+      extraProperties: { reason: 'no_segment_configured', report_source: source },
+    })
+    return res.status(503).json({ error: 'Email is not configured right now. Try again later.', code: 'no_segment_configured' })
   }
 
   const { subject, html } = renderGradeReportEmail(record, {
     shareUrl: shareUrlIfPublic(req, record),
   })
-  const source = reportSourceFor(record)
 
   try {
     await sendEmail({
@@ -141,14 +152,12 @@ export default async function handler(req, res) {
       event: 'Signup Failed',
       email: clean,
       attribution,
-      extraProperties: { reason: 'send_failed' },
+      extraProperties: { reason: 'send_failed', report_source: source },
     })
     return res.status(502).json({ error: 'Could not send the report. Try again in a moment.' })
   }
 
-  // Segment add is best-effort: the user already has their report, so a segment
-  // failure must not turn a delivered email into an error response.
-  let segResult = { added: false, exists: false }
+  let segResult = { added: false, exists: null, reason: 'segment_add_failed' }
   try {
     segResult = await addContactToSegment({
       apiKey,
@@ -157,7 +166,23 @@ export default async function handler(req, res) {
       attribution,
     })
   } catch (err) {
-    console.warn('Report email add-contact failed:', err?.name || 'UnknownError')
+    console.error('Report email add-contact failed:', err?.message || err?.name || 'UnknownError')
+    segResult = { added: false, exists: null, reason: 'segment_add_error' }
+  }
+
+  if (!segResult.added) {
+    const reason = segResult.reason || 'segment_add_failed'
+    console.error(`Report email: segment add failed for ${clean} (${reason})`)
+    await capturePostHogEvent({
+      event: 'Signup Failed',
+      email: clean,
+      attribution,
+      extraProperties: { reason, report_source: source },
+    })
+    return res.status(502).json({
+      error: 'Could not complete signup. Try again in a moment.',
+      code: 'segment_add_failed',
+    })
   }
 
   await capturePostHogEvent({
@@ -165,7 +190,7 @@ export default async function handler(req, res) {
     email: clean,
     attribution,
     extraProperties: {
-      is_new: !segResult.exists,
+      is_new: segResult.exists === false,
       report_source: source,
     },
   })
