@@ -1,13 +1,15 @@
 // Netlify Forms event function — auto-invoked whenever a form submission is
-// created on this site. When someone signs up through the EmailCapture
-// component (form-name="pws-newsletter"), we:
-//   1. check whether the contact already exists in the PromptWritingStudio
-//      Resend segment (GET /audiences/{segmentId}/contacts/{email}),
-//   2. add them as a contact to the segment,
+// created on this site. When someone signs up through an accepted newsletter
+// form ("pws-newsletter" or "ai-workforce-monthly"), we:
+//   1. check whether the contact already exists in Resend globally
+//      (GET /contacts/{email}),
+//   2. add them as a contact and attach them to the segment
+//      (POST /audiences/{segmentId}/contacts + POST /contacts/{email}/segments/{segmentId}),
 //   3. apply set-if-empty attribution properties (source_surface, signup_page,
-//      signup_utm_*, signup_referrer) via PATCH /contacts/{email},
-//   4. fire the `promptwritingstudio.welcome` event ONLY when `!exists` so
-//      repeat signups do not trigger duplicate welcome sequences, and
+//      signup_utm_*, signup_referrer) via PATCH /contacts/{email} when the
+//      lookup succeeded (skipped on unknown lookup so attribution isn't overwritten),
+//   4. fire the `promptwritingstudio.welcome` event ONLY when `exists === false`
+//      so repeat signups and unknown lookups do not trigger duplicate welcomes, and
 //   5. emit cookie-free server-side PostHog `Signup Confirmed` / `Signup Failed`.
 
 const crypto = require('crypto');
@@ -24,6 +26,7 @@ const POSTHOG_PUBLIC_TOKEN =
 const SITE = 'promptwritingstudio';
 const HOST = 'promptwritingstudio.com';
 const SOURCE_MAX_LENGTH = 120;
+const ACCEPTED_FORMS = new Set(['pws-newsletter', 'ai-workforce-monthly']);
 
 function sanitizeSlug(val, fallback = 'newsletter') {
   const raw = String(val || '')
@@ -104,10 +107,10 @@ function isEmptyProp(val) {
   return val === null || val === undefined || val === '' || val === 'unknown';
 }
 
-async function getExistingContact({ apiKey, segmentId, email }) {
+async function getExistingContact({ apiKey, email }) {
   try {
     const resp = await fetch(
-      `${RESEND_API}/audiences/${segmentId}/contacts/${encodeURIComponent(email)}`,
+      `${RESEND_API}/contacts/${encodeURIComponent(email)}`,
       {
         method: 'GET',
         headers: {
@@ -130,15 +133,21 @@ async function getExistingContact({ apiKey, segmentId, email }) {
     if (resp.status === 404) {
       return { exists: false, properties: {} };
     }
-    return { exists: false, properties: {} };
+    const errBody = await resp.text().catch(() => '');
+    console.warn(
+      `submission-created: contact lookup returned ${resp.status} (treating as unknown): ${errBody.slice(0, 200)}`,
+    );
+    return { exists: null, properties: {} };
   } catch (err) {
-    console.warn('submission-created: contact lookup failed (non-fatal)', err?.message);
-    return { exists: false, properties: {} };
+    console.warn('submission-created: contact lookup failed (treating as unknown)', err?.message);
+    return { exists: null, properties: {} };
   }
 }
 
 // Add the subscriber to the Resend segment. Idempotent: an already-present
-// contact returns non-2xx, which we treat as a soft success (re-subscribe).
+// contact returns 409 / "already exists", which we treat as a soft success
+// (re-subscribe), and we always call POST /contacts/{email}/segments/{segmentId}
+// so existing global contacts are attached to this site's segment as well.
 async function addContactToSegment({ apiKey, segmentId, email }) {
   const resp = await fetch(`${RESEND_API}/audiences/${segmentId}/contacts`, {
     method: 'POST',
@@ -156,6 +165,25 @@ async function addContactToSegment({ apiKey, segmentId, email }) {
     }
     // 409 / "already exists" is expected on re-submit — not an error.
     console.warn(`submission-created: add-contact ${resp.status}: ${body}`);
+  }
+
+  const segResp = await fetch(
+    `${RESEND_API}/contacts/${encodeURIComponent(email)}/segments/${encodeURIComponent(segmentId)}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+    },
+  );
+
+  if (!segResp.ok) {
+    const segBody = await segResp.text().catch(() => '');
+    if (segResp.status !== 409 && !segBody.toLowerCase().includes('already')) {
+      throw new Error(`Resend add-to-segment ${segResp.status}: ${segBody}`);
+    }
+    console.warn(`submission-created: add-to-segment ${segResp.status}: ${segBody}`);
   }
 }
 
@@ -181,21 +209,51 @@ async function patchContactAttribution({ apiKey, email, existingProperties = {},
     return { patched: false, properties: {} };
   }
 
+  const url = `${RESEND_API}/contacts/${encodeURIComponent(email)}`;
+  const headers = {
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+  };
+
   try {
-    const resp = await fetch(`${RESEND_API}/contacts/${encodeURIComponent(email)}`, {
+    const resp = await fetch(url, {
       method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify({ properties: toPatch }),
     });
-    if (!resp.ok) {
-      const body = await resp.text().catch(() => '');
-      console.warn(`submission-created: patch-contact ${resp.status}: ${body}`);
-      return { patched: false, properties: toPatch };
+    if (resp.ok) {
+      return { patched: true, properties: toPatch };
     }
-    return { patched: true, properties: toPatch };
+    const body = await resp.text().catch(() => '');
+    console.warn(`submission-created: patch-contact ${resp.status}: ${body}`);
+
+    if ((resp.status === 400 || resp.status === 422) && Object.keys(toPatch).length > 1) {
+      const succeeded = {};
+      for (const [key, val] of Object.entries(toPatch)) {
+        try {
+          const retryResp = await fetch(url, {
+            method: 'PATCH',
+            headers,
+            body: JSON.stringify({ properties: { [key]: val } }),
+          });
+          if (retryResp.ok) {
+            succeeded[key] = val;
+          } else {
+            const retryBody = await retryResp.text().catch(() => '');
+            console.warn(
+              `submission-created: patch-contact fallback ${key} ${retryResp.status}: ${retryBody.slice(0, 200)}`,
+            );
+          }
+        } catch (retryErr) {
+          console.warn(`submission-created: patch-contact fallback ${key} failed:`, retryErr?.message);
+        }
+      }
+      if (Object.keys(succeeded).length > 0) {
+        return { patched: true, properties: succeeded };
+      }
+    }
+
+    return { patched: false, properties: toPatch };
   } catch (err) {
     console.warn('submission-created: patch-contact failed (non-fatal)', err?.message);
     return { patched: false, properties: toPatch };
@@ -278,7 +336,7 @@ exports.handler = async (event) => {
     return { statusCode: 200, body: 'ignored' };
   }
 
-  if (payload.form_name !== 'pws-newsletter') {
+  if (!ACCEPTED_FORMS.has(payload.form_name)) {
     return { statusCode: 200, body: 'skip: wrong form' };
   }
 
@@ -329,29 +387,35 @@ exports.handler = async (event) => {
   try {
     const { exists, properties: existingProperties } = await getExistingContact({
       apiKey,
-      segmentId,
       email,
     });
     await addContactToSegment({ apiKey, segmentId, email });
-    await patchContactAttribution({
-      apiKey,
-      email,
-      existingProperties,
-      attribution,
-    });
-    if (!exists) {
+    if (exists !== null) {
+      await patchContactAttribution({
+        apiKey,
+        email,
+        existingProperties,
+        attribution,
+      });
+    } else {
+      console.warn(
+        `submission-created: skipping attribution patch for ${email} (contact lookup unknown)`,
+      );
+    }
+    if (exists === false) {
       await fireWelcomeEvent({ apiKey, email, source });
     }
 
+    const isNew = exists === false;
     await capturePostHogEvent({
       event: 'Signup Confirmed',
       email,
       attribution,
-      extraProperties: { is_new: !exists },
+      extraProperties: { is_new: isNew },
     });
 
     console.log(
-      `submission-created: subscribed (is_new=${!exists}) for ${email} (source_surface=${attribution.source_surface})`,
+      `submission-created: subscribed (is_new=${isNew}) for ${email} (source_surface=${attribution.source_surface})`,
     );
     return { statusCode: 200, body: 'sent' };
   } catch (err) {
